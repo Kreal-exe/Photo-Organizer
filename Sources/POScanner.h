@@ -41,6 +41,7 @@ typedef void (^POScanProgress)(POScanPhase phase, NSUInteger done, NSUInteger to
 
 /// Runs the scan on a background queue; both blocks are called on the main queue.
 - (void)startWithProgress:(nullable POScanProgress)progress
+               enumerated:(nullable void (^)(NSArray<POPhotoItem *> *items))enumerated
                completion:(void (^)(NSArray<POPhotoItem *> *_Nullable items))completion;
 
 - (void)cancel;

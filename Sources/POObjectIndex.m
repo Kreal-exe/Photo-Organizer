@@ -1,4 +1,5 @@
 #import "POObjectIndex.h"
+#import "POKinds.h"
 #import <Vision/Vision.h>
 #import <Accelerate/Accelerate.h>
 
@@ -6,8 +7,15 @@
 static const NSUInteger PODim = 768;
 static const NSUInteger POMaximumObjects = 3;
 
+static NSData *POVectorsForKey(NSDictionary<NSString *, NSData *> *vectors, NSString *key) {
+    NSData *value = vectors[key];
+    if (value || ![key containsString:@"|"]) return value;
+    return vectors[[key componentsSeparatedByString:@"|"].firstObject];
+}
+
 @implementation POObjectIndex {
     NSMutableDictionary<NSString *, NSData *> *_vectors;   // key → n × PODim half-precision floats
+    NSMutableDictionary<NSString *, NSData *> *_mobileCLIPVectors; // key → n × 512 float16 vectors from Windows
     NSMutableArray<NSString *> *_unsaved;
 }
 
@@ -29,6 +37,7 @@ static const NSUInteger POMaximumObjects = 3;
 - (instancetype)init {
     if ((self = [super init])) {
         _vectors = [NSMutableDictionary dictionary];
+        _mobileCLIPVectors = [NSMutableDictionary dictionary];
         _unsaved = [NSMutableArray array];
         NSData *data = [NSData dataWithContentsOfURL:POObjectIndex.fileURL options:NSDataReadingMappedIfSafe error:NULL];
         const uint8_t *bytes = data.bytes;
@@ -51,8 +60,14 @@ static const NSUInteger POMaximumObjects = 3;
 
 - (BOOL)hasVectorsForKey:(NSString *)key {
     @synchronized (self) {
-        return _vectors[key] != nil;
+        return POVectorsForKey(_vectors, key) != nil || POVectorsForKey(_mobileCLIPVectors, key) != nil;
     }
+}
+
+- (void)setMobileCLIPVectors:(NSArray<NSData *> *)vectors forKey:(NSString *)key {
+    NSMutableData *packed = [NSMutableData data];
+    for (NSData *vector in vectors) if (vector.length == 512 * 2) [packed appendData:vector];
+    if (packed.length) @synchronized (self) { _mobileCLIPVectors[key] = packed; }
 }
 
 - (void)setVectors:(NSData *)vectors forKey:(NSString *)key {
@@ -182,12 +197,25 @@ static void POAppendHalf(NSMutableData *out, NSData *vector) {
     return print;
 }
 
++ (NSData *)mobileCLIPQueryVectorForImage:(CGImageRef)image rect:(CGRect)rect {
+    CGRect bounds = CGRectMake(0, 0, CGImageGetWidth(image), CGImageGetHeight(image));
+    CGRect cropRect = CGRectIntegral(CGRectIntersection(CGRectInset(rect, -rect.size.width * 0.04, -rect.size.height * 0.04), bounds));
+    if (cropRect.size.width < 16 || cropRect.size.height < 16) return nil;
+    CGImageRef crop = CGImageCreateWithImageInRect(image, cropRect);
+    NSError *error = nil;
+    POKindEncoder *encoder = [POKindEncoder encoderWithError:&error];
+    NSArray<NSData *> *vectors = encoder ? [encoder vectorsForImage:crop] : nil;
+    CGImageRelease(crop);
+    return vectors.firstObject;
+}
+
 #pragma mark - Search
 
 - (NSUInteger)countOfIndexedKeys:(NSArray<NSString *> *)keys {
     NSUInteger count = 0;
     @synchronized (self) {
-        for (NSString *key in keys) if ((id)key != NSNull.null && _vectors[key]) count++;
+        for (NSString *key in keys) if ((id)key != NSNull.null &&
+            (POVectorsForKey(_vectors, key) || POVectorsForKey(_mobileCLIPVectors, key))) count++;
     }
     return count;
 }
@@ -195,24 +223,32 @@ static void POAppendHalf(NSMutableData *out, NSData *vector) {
 - (NSArray<POPhotoItem *> *)itemsNearest:(NSData *)query inItems:(NSArray<POPhotoItem *> *)items keys:(NSArray<NSString *> *)keys
                                    limit:(NSUInteger)limit distances:(NSArray<NSNumber *> **)distancesOut {
     NSDictionary<NSString *, NSData *> *vectors;
+    NSDictionary<NSString *, NSData *> *mobileVectors;
     @synchronized (self) {
         vectors = [_vectors copy];
+        mobileVectors = [_mobileCLIPVectors copy];
     }
+    BOOL mobileCLIP = query.length == 512 * 2;
     NSUInteger count = items.count;
     float *best = malloc(MAX(count, 1) * sizeof(float));
     dispatch_apply(count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t index) {
         best[index] = FLT_MAX;
         NSString *key = keys[index];
-        NSData *stored = (id)key == NSNull.null ? nil : vectors[key];
-        NSUInteger prints = stored.length / (PODim * 2);
+        NSData *stored = (id)key == NSNull.null ? nil : (mobileCLIP ? POVectorsForKey(mobileVectors, key) : POVectorsForKey(vectors, key));
+        NSUInteger dimension = mobileCLIP ? 512 : PODim;
+        NSUInteger prints = stored.length / (dimension * 2);
         if (!prints) return;
-        float buffer[PODim];
+        float buffer[768], queryVector[768];
+        if (mobileCLIP) {
+            vImage_Buffer qsrc = {(void *)query.bytes, 1, 512, 512 * 2}, qdst = {queryVector, 1, 512, 512 * 4};
+            vImageConvert_Planar16FtoPlanarF(&qsrc, &qdst, 0);
+        }
         for (NSUInteger p = 0; p < prints; p++) {
-            vImage_Buffer source = {(void *)((const uint8_t *)stored.bytes + p * PODim * 2), 1, PODim, PODim * 2};
-            vImage_Buffer destination = {buffer, 1, PODim, PODim * 4};
+            vImage_Buffer source = {(void *)((const uint8_t *)stored.bytes + p * dimension * 2), 1, dimension, dimension * 2};
+            vImage_Buffer destination = {buffer, 1, dimension, dimension * 4};
             vImageConvert_Planar16FtoPlanarF(&source, &destination, 0);
             float dot = 0;
-            vDSP_dotpr(buffer, 1, query.bytes, 1, &dot, PODim);
+            vDSP_dotpr(buffer, 1, mobileCLIP ? queryVector : query.bytes, 1, &dot, dimension);
             float distance = 2 - 2 * dot;   // squared distance between unit vectors
             if (distance < best[index]) best[index] = distance;
         }

@@ -19,12 +19,14 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// The print of `rect` (in `image`'s pixels, origin top-left) — what the user marked.
 + (nullable NSData *)queryVectorForImage:(CGImageRef)image rect:(CGRect)rect;
++ (nullable NSData *)mobileCLIPQueryVectorForImage:(CGImageRef)image rect:(CGRect)rect;
 
 /// The salient object Vision would pick in `image` (pixels, origin top-left), or CGRectNull.
 + (CGRect)mostSalientRectInImage:(CGImageRef)image;
 
 - (BOOL)hasVectorsForKey:(NSString *)key;
 - (void)setVectors:(NSData *)vectors forKey:(NSString *)key;
+- (void)setMobileCLIPVectors:(NSArray<NSData *> *)vectors forKey:(NSString *)key;
 /// Writes what was added since the last save.
 - (void)save;
 /// Forgets every print, on the disk too.

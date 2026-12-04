@@ -127,12 +127,13 @@ static void POReadVideoMetadata(POPhotoItem *item) {
 
 /// What the scanner has read from each file of a folder — its metadata and content hash — kept in
 /// ~/Library/Application Support/Photo Organizer/Scans, one file per folder. It is saved while the scan runs, so a
-/// scan cut short (the app quit, the Mac turned off) goes on where it stopped, and a rescan reads only the files that
-/// are new or changed (another size or modification time).
+/// scan cut short (the app quit, the Mac turned off) goes on where it stopped. A file is matched by name and size,
+/// including when it moved inside the library; modification times on FAT/exFAT copies are not reliable.
 @interface POScanCache : NSObject
 - (instancetype)initWithRootURL:(NSURL *)rootURL;
-/// Puts what was read before into the item; NO when the file is new or has changed since.
+/// Puts what was read before into the item; NO when no unambiguous name-and-size match exists.
 - (BOOL)restoreMetadataOfItem:(POPhotoItem *)item;
+- (NSArray<POPhotoItem *> *)cachedItemsForRoot:(NSURL *)rootURL;
 - (NSString *)hashOfItem:(POPhotoItem *)item;
 /// Call right after the embedded metadata was read, before the file and name dates are applied.
 - (void)rememberMetadataOfItem:(POPhotoItem *)item;
@@ -143,6 +144,7 @@ static void POReadVideoMetadata(POPhotoItem *item) {
 @implementation POScanCache {
     NSURL *_fileURL;
     NSMutableDictionary<NSString *, NSMutableDictionary *> *_records;   // relative path → record
+    NSMutableDictionary<NSString *, id> *_recordsByNameAndSize;          // name-size → relative path, NSNull when ambiguous
     NSUInteger _unsaved;
     CFAbsoluteTime _lastSave;
 }
@@ -151,7 +153,8 @@ static void POReadVideoMetadata(POPhotoItem *item) {
     if ((self = [super init])) {
         NSURL *support = [NSFileManager.defaultManager URLForDirectory:NSApplicationSupportDirectory inDomain:NSUserDomainMask
                                                      appropriateForURL:nil create:YES error:NULL];
-        NSURL *folder = [support URLByAppendingPathComponent:@"Photo Organizer/Scans" isDirectory:YES];
+        NSURL *appData = [support URLByAppendingPathComponent:@"Photo Organizer" isDirectory:YES];
+        NSURL *folder = [appData URLByAppendingPathComponent:@"Scans" isDirectory:YES];
         [NSFileManager.defaultManager createDirectoryAtURL:folder withIntermediateDirectories:YES attributes:nil error:NULL];
         NSData *path = [rootURL.path.precomposedStringWithCanonicalMapping dataUsingEncoding:NSUTF8StringEncoding];
         unsigned char digest[CC_SHA256_DIGEST_LENGTH];
@@ -160,13 +163,16 @@ static void POReadVideoMetadata(POPhotoItem *item) {
         for (int i = 0; i < 8; i++) [name appendFormat:@"%02x", digest[i]];
         _fileURL = [folder URLByAppendingPathComponent:[name stringByAppendingString:@".plist"]];
         _records = [NSMutableDictionary dictionary];
+        POImportWindowsScanCache(appData, rootURL, _fileURL);
         [POScanCache load:_fileURL into:_records];
+        _recordsByNameAndSize = [NSMutableDictionary dictionary];
         // A folder opened for the first time at this place — moved or copied from another (another disk, another
         // name): the cache of its old place fits its files and is taken over, so nothing is read again. As on Windows.
         if (!_records.count && [self adoptCacheIn:folder forRoot:rootURL]) {
             _unsaved = 1;
             [self save];
         }
+        for (NSString *key in _records) [self indexRecordAtPath:key];
         _lastSave = CFAbsoluteTimeGetCurrent();
     }
     return self;
@@ -230,21 +236,91 @@ static NSString *POStampAtPath(NSString *path) {
 
 static const NSInteger POMetadataVersion = 2;
 
-/// Size and modification time (to the nanosecond): when either changes, the file is read again.
+/// Size and modification time (to the nanosecond), used when adopting another folder's cache.
 static NSString *POFileStamp(POPhotoItem *item) {
     struct stat info;
     if (stat(item.url.fileSystemRepresentation, &info) != 0) return nil;
     return [NSString stringWithFormat:@"%lld-%ld.%09ld", (long long)info.st_size, (long)info.st_mtimespec.tv_sec, (long)info.st_mtimespec.tv_nsec];
 }
 
+/// The Windows cache stores the same scan records in a binary format. Convert it before reading
+/// metadata so name-and-size matches survive a change of operating system and volume identifiers.
+static void POImportWindowsScanCache(NSURL *support, NSURL *rootURL, NSURL *destination) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *scanFolder = [support URLByAppendingPathComponent:@"scans" isDirectory:YES];
+    NSArray<NSURL *> *files = [fm contentsOfDirectoryAtURL:scanFolder includingPropertiesForKeys:@[NSURLContentModificationDateKey]
+                                                  options:NSDirectoryEnumerationSkipsHiddenFiles error:NULL];
+    NSDate *newest = NSDate.distantPast;
+    BOOL hasBinaryCache = NO;
+    for (NSURL *file in files) {
+        if (![file.pathExtension.lowercaseString isEqualToString:@"bin"]) continue;
+        hasBinaryCache = YES;
+        NSDate *modified = nil;
+        [file getResourceValue:&modified forKey:NSURLContentModificationDateKey error:NULL];
+        if ([modified compare:newest] == NSOrderedDescending) newest = modified;
+    }
+    if (!hasBinaryCache) return;
+    NSDate *converted = nil;
+    [destination getResourceValue:&converted forKey:NSURLContentModificationDateKey error:NULL];
+    if (converted && [converted compare:newest] != NSOrderedAscending) return;
+
+    NSURL *script = [NSBundle.mainBundle URLForResource:@"import_windows_scan_cache" withExtension:@"py"];
+    if (!script) return;
+    NSString *python = nil;
+    for (NSString *directory in @[@"/opt/homebrew/bin", @"/usr/local/bin", @"/Library/Frameworks/Python.framework/Versions/Current/bin", @"/usr/bin"]) {
+        for (NSString *name in @[@"python3.15", @"python3.14", @"python3.13", @"python3.12", @"python3.11", @"python3.10", @"python3"]) {
+            NSString *candidate = [directory stringByAppendingPathComponent:name];
+            if ([fm isExecutableFileAtPath:candidate]) { python = candidate; break; }
+        }
+        if (python) break;
+    }
+    if (!python) return;
+
+    NSTask *task = [NSTask new];
+    task.executableURL = [NSURL fileURLWithPath:python];
+    task.arguments = @[@"-I", script.path, @"--root", rootURL.path, @"--support", support.path, @"--output", destination.path];
+    task.standardInput = NSFileHandle.fileHandleWithNullDevice;
+    task.standardOutput = NSFileHandle.fileHandleWithNullDevice;
+    task.standardError = NSFileHandle.fileHandleWithNullDevice;
+    if (![task launchAndReturnError:NULL]) return;
+    [task waitUntilExit];
+}
+
+static NSString *PONameSizeKey(NSString *path, unsigned long long size) {
+    return [NSString stringWithFormat:@"%@|%llu", path.lastPathComponent.lowercaseString, size];
+}
+
+- (void)indexRecordAtPath:(NSString *)path {
+    NSDictionary *record = _records[path];
+    NSString *stamp = record[@"stamp"];
+    unsigned long long size = 0;
+    if (![stamp isKindOfClass:NSString.class] || sscanf(stamp.UTF8String, "%llu", &size) != 1) return;
+    NSString *key = PONameSizeKey(path, size);
+    id previous = _recordsByNameAndSize[key];
+    if (!previous) _recordsByNameAndSize[key] = path;
+    else if (![previous isEqual:path]) _recordsByNameAndSize[key] = NSNull.null;
+}
+
 /// The record of the file when it has not changed since it was made, or nil.
 - (NSMutableDictionary *)currentRecordOf:(POPhotoItem *)item stamp:(NSString **)stampOut {
-    NSString *stamp = POFileStamp(item);
+    // Cache reads happen for every media item on every library open. Its current size was already
+    // obtained by the directory enumerator, so do not issue another stat (or compare volume-specific
+    // mtimes) just to recover a date from a portable name-and-size cache.
+    NSString *stamp = stampOut ? POFileStamp(item) : nil;
     if (stampOut) *stampOut = stamp;
-    if (!stamp) return nil;
     @synchronized (self) {
         NSMutableDictionary *record = _records[item.relativePath];
-        return [record[@"stamp"] isEqual:stamp] ? record : nil;
+        if (stamp && [record[@"stamp"] isEqual:stamp]) return record;
+        unsigned long long size = item.fileSize;
+        // Keep the record for the same relative filename when only the copy's timestamp changed.
+        unsigned long long oldSize = 0;
+        if ([record[@"stamp"] isKindOfClass:NSString.class] &&
+            sscanf([record[@"stamp"] UTF8String], "%llu", &oldSize) == 1 && oldSize == size) return record;
+        // A file moved within the library (or copied back from another disk) keeps its name and size even when
+        // exFAT changes its modification time. Only borrow a record when that name and size identify one cached file.
+        NSString *oldPath = _recordsByNameAndSize[PONameSizeKey(item.relativePath, size)];
+        if (![oldPath isKindOfClass:NSString.class]) return nil;
+        return _records[oldPath];
     }
 }
 
@@ -275,6 +351,49 @@ static NSString *POFileStamp(POPhotoItem *item) {
     return YES;
 }
 
+- (NSArray<POPhotoItem *> *)cachedItemsForRoot:(NSURL *)rootURL {
+    NSMutableArray<POPhotoItem *> *items = [NSMutableArray arrayWithCapacity:_records.count];
+    @synchronized (self) {
+        [_records enumerateKeysAndObjectsUsingBlock:^(NSString *relativePath, NSDictionary *record, BOOL *stop) {
+            if (![record[@"read"] boolValue] || [record[@"v"] integerValue] < POMetadataVersion) return;
+            POMediaFileKind kind = POMediaKindOfExtension(relativePath.pathExtension);
+            if (kind == POMediaFileKindNone) return;
+            NSString *stamp = record[@"stamp"];
+            unsigned long long size = 0;
+            if (![stamp isKindOfClass:NSString.class] || sscanf(stamp.UTF8String, "%llu", &size) != 1) return;
+            NSURL *url = [rootURL URLByAppendingPathComponent:relativePath];
+            POPhotoItem *item = [[POPhotoItem alloc] initWithURL:url relativePath:relativePath rootURL:rootURL];
+            item.video = kind == POMediaFileKindVideo;
+            item.fileSize = size;
+            NSArray<NSNumber *> *pixels = record[@"size"];
+            if ([pixels isKindOfClass:NSArray.class] && pixels.count == 2) {
+                item.pixelWidth = pixels[0].integerValue;
+                item.pixelHeight = pixels[1].integerValue;
+            }
+            item.duration = [record[@"duration"] doubleValue];
+            NSDate *date = record[@"date"];
+            if ([date isKindOfClass:NSDate.class]) {
+                item.date = date;
+                item.dateSource = PODateSourceEXIF;
+            } else if ((date = PODateFromFileName(relativePath.lastPathComponent))) {
+                item.date = date;
+                item.dateSource = PODateSourceName;
+            }
+            NSArray<NSNumber *> *place = record[@"place"];
+            if ([place isKindOfClass:NSArray.class] && place.count == 2) {
+                item.latitude = place[0].doubleValue;
+                item.longitude = place[1].doubleValue;
+                item.hasLocation = YES;
+            }
+            [items addObject:item];
+        }];
+    }
+    [items sortUsingComparator:^NSComparisonResult(POPhotoItem *a, POPhotoItem *b) {
+        return [a.date compare:b.date] ?: [a.relativePath localizedStandardCompare:b.relativePath];
+    }];
+    return items;
+}
+
 - (NSString *)hashOfItem:(POPhotoItem *)item {
     @synchronized (self) {
         NSString *hash = [self currentRecordOf:item stamp:NULL][@"hash"];
@@ -285,11 +404,22 @@ static NSString *POFileStamp(POPhotoItem *item) {
 /// Call while holding the lock.
 - (NSMutableDictionary *)recordToUpdateFor:(POPhotoItem *)item {
     NSString *stamp;
-    NSMutableDictionary *record = [self currentRecordOf:item stamp:&stamp];
+    NSMutableDictionary *record = _records[item.relativePath];
+    stamp = POFileStamp(item);
     if (!stamp) return nil;
-    if (!record) {
-        record = [NSMutableDictionary dictionaryWithObject:stamp forKey:@"stamp"];
+    if (![record[@"stamp"] isEqual:stamp]) {
+        // Keep the cached metadata/hash but stamp it for this location, so later reads are exact.
+        unsigned long long size = 0;
+        sscanf(stamp.UTF8String, "%llu", &size);
+        unsigned long long oldSize = 0;
+        BOOL samePathAndSize = [record[@"stamp"] isKindOfClass:NSString.class] &&
+            sscanf([record[@"stamp"] UTF8String], "%llu", &oldSize) == 1 && oldSize == size;
+        NSString *oldPath = samePathAndSize ? item.relativePath : _recordsByNameAndSize[PONameSizeKey(item.relativePath, size)];
+        NSDictionary *oldRecord = [oldPath isKindOfClass:NSString.class] ? _records[oldPath] : nil;
+        record = oldRecord ? ([oldPath isEqual:item.relativePath] ? oldRecord : [oldRecord mutableCopy]) : [NSMutableDictionary dictionary];
+        record[@"stamp"] = stamp;
         _records[item.relativePath] = record;
+        [self indexRecordAtPath:item.relativePath];
     }
     return record;
 }
@@ -340,13 +470,7 @@ static NSString *POFileStamp(POPhotoItem *item) {
 
 static void POReadEmbeddedMetadata(POPhotoItem *item);
 
-static void POReadMetadata(POPhotoItem *item, POScanCache *cache) {
-    NSDate *fileDate = item.date;   // the earlier of the file system's creation and modification dates
-    // What an earlier scan read from an unchanged file is not read again.
-    if (item.isCloudOnly || ![cache restoreMetadataOfItem:item]) {
-        POReadEmbeddedMetadata(item);
-        [cache rememberMetadataOfItem:item];
-    }
+static void PORefineMetadataDate(POPhotoItem *item, NSDate *fileDate) {
     // A file can't have been shot after it was created. Re-encoding, rotating or exporting a video stamps the
     // container with the time of the export while the file often keeps its original creation date — so an
     // embedded date more than a day later than the file's own is an editing date, and the file date is closer.
@@ -363,6 +487,14 @@ static void POReadMetadata(POPhotoItem *item, POScanCache *cache) {
         item.date = nameDate;
         item.dateSource = PODateSourceName;
     }
+}
+
+static void POReadMetadata(POPhotoItem *item, POScanCache *cache) {
+    NSDate *fileDate = item.fileDate;   // the earlier filesystem date, preserved before a cached EXIF date is applied
+    // The full cache pass has already restored every hit. Only files without a usable cache record get opened.
+    POReadEmbeddedMetadata(item);
+    [cache rememberMetadataOfItem:item];
+    PORefineMetadataDate(item, fileDate);
 }
 
 /// Reads pixel size and capture date from the image header without decoding the image.
@@ -646,10 +778,18 @@ static void PODateFromTakeoutSidecars(NSArray<POPhotoItem *> *items, NSArray<NSU
     }
 }
 
+@interface POScanner ()
+- (NSArray<POPhotoItem *> *)scanWithProgress:(nullable POScanProgress)progress
+                                  enumerated:(nullable void (^)(NSArray<POPhotoItem *> *items))enumerated;
+@end
+
 @implementation POScanner {
     NSMutableArray<NSURL *> *_sidecars;   // .json files met while enumerating (Google Takeout metadata)
     atomic_bool _cancelled;
     atomic_uint_fast64_t _done;
+    void (^_enumerated)(NSArray<POPhotoItem *> *items);
+    NSDictionary<NSString *, POScanCache *> *_scanCaches;
+    BOOL _didPublishCachedPreview;
 }
 
 + (NSArray<NSURL *> *)normalizedRootURLs:(NSArray<NSURL *> *)urls {
@@ -693,33 +833,76 @@ static void PODateFromTakeoutSidecars(NSArray<POPhotoItem *> *items, NSArray<NSU
     atomic_store(&_cancelled, true);
 }
 
-- (void)startWithProgress:(POScanProgress)progress completion:(void (^)(NSArray<POPhotoItem *> *))completion {
+- (void)startWithProgress:(POScanProgress)progress enumerated:(void (^)(NSArray<POPhotoItem *> *))enumerated completion:(void (^)(NSArray<POPhotoItem *> *))completion {
     POScanProgress mainProgress = progress ? ^(POScanPhase phase, NSUInteger done, NSUInteger total) {
         dispatch_async(dispatch_get_main_queue(), ^{ progress(phase, done, total); });
     } : nil;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSArray<POPhotoItem *> *items = [self scanWithProgress:mainProgress];
+        NSArray<POPhotoItem *> *items = [self scanWithProgress:mainProgress enumerated:^(NSArray<POPhotoItem *> *found) {
+            if (enumerated) dispatch_sync(dispatch_get_main_queue(), ^{ enumerated(found); });
+        }];
         dispatch_async(dispatch_get_main_queue(), ^{ completion(items); });
     });
 }
 
 - (NSArray<POPhotoItem *> *)scanWithProgress:(POScanProgress)progress {
-    NSMutableArray<POPhotoItem *> *items = [self enumerateMediaWithProgress:progress];
-    if (atomic_load(&_cancelled)) return nil;
+    return [self scanWithProgress:progress enumerated:nil];
+}
 
-    // What earlier scans of these folders read is reused: a cache per folder.
+- (NSArray<POPhotoItem *> *)scanWithProgress:(POScanProgress)progress enumerated:(void (^)(NSArray<POPhotoItem *> *))enumerated {
+    // Load the small per-library scan cache before walking files, so each item can pick up its saved
+    // date and pixel dimensions as soon as its name and size are known.
     NSMutableDictionary<NSString *, POScanCache *> *caches = [NSMutableDictionary dictionary];
     for (NSURL *root in self.rootURLs) caches[root.path] = [[POScanCache alloc] initWithRootURL:root];
-    [self forEach:items phase:POScanPhaseMetadata progress:progress work:^(POPhotoItem *item) {
+    _scanCaches = caches;
+    _enumerated = enumerated;
+    _didPublishCachedPreview = NO;
+    // Display the previous complete-enough snapshot immediately. The normal walk below reconciles it with
+    // the drive, adding new files and removing moved or deleted ones without delaying the first library view.
+    if (enumerated) {
+        NSMutableArray<POPhotoItem *> *cached = [NSMutableArray array];
+        for (NSURL *root in self.rootURLs) [cached addObjectsFromArray:[caches[root.path] cachedItemsForRoot:root]];
+        if (cached.count >= 200) {
+            _didPublishCachedPreview = YES;
+            enumerated(cached);
+        }
+    }
+    NSMutableArray<POPhotoItem *> *items = [self enumerateMediaWithProgress:progress];
+    _enumerated = nil;
+    _scanCaches = nil;
+    if (atomic_load(&_cancelled)) return nil;
+
+    // Sidecar dates are also available before the library first paints. If any file misses the cache,
+    // these overrides are applied again after only those few files' embedded metadata is read.
+    PODateFromTakeoutSidecars(items, _sidecars);
+    PODateFromNeighbors(items);
+    PODateFromTakeoutFolders(items);
+    [POManualDates applyToItems:items];
+    if (enumerated) {
+        // Keep the preview in the same chronological order as the completed library.
+        NSArray<POPhotoItem *> *preview = [items sortedArrayUsingComparator:^NSComparisonResult(POPhotoItem *a, POPhotoItem *b) {
+            return [a.date compare:b.date] ?: [a.relativePath localizedStandardCompare:b.relativePath];
+        }];
+        enumerated(preview); // full media list, cached dates and sizes, before reading cache misses
+    }
+
+    NSMutableArray<POPhotoItem *> *uncached = [NSMutableArray array];
+    for (POPhotoItem *item in items) {
+        if (item.isCloudOnly) continue;
+        if (![caches[item.rootURL.path] restoreMetadataOfItem:item]) [uncached addObject:item];
+    }
+    [self forEach:uncached phase:POScanPhaseMetadata progress:progress work:^(POPhotoItem *item) {
         POReadMetadata(item, caches[item.rootURL.path]);
     }];
     for (POScanCache *cache in caches.allValues) [cache save];
     if (atomic_load(&_cancelled)) return nil;
 
-    PODateFromTakeoutSidecars(items, _sidecars);
-    PODateFromNeighbors(items);
-    PODateFromTakeoutFolders(items);
-    [POManualDates applyToItems:items];
+    if (uncached.count) {
+        PODateFromTakeoutSidecars(items, _sidecars);
+        PODateFromNeighbors(items);
+        PODateFromTakeoutFolders(items);
+        [POManualDates applyToItems:items];
+    }
 
     [self findDuplicatesIn:items caches:caches progress:progress];
     for (POScanCache *cache in caches.allValues) [cache save];
@@ -784,8 +967,11 @@ static void PODateFromTakeoutSidecars(NSArray<POPhotoItem *> *items, NSArray<NSU
         NSDate *created = values[NSURLCreationDateKey], *modified = values[NSURLContentModificationDateKey];
         item.date = (created && modified) ? [created earlierDate:modified] : (created ?: modified ?: NSDate.date);
         item.fileDate = item.date;
+        POScanCache *cache = _scanCaches[rootURL.path];
+        if (!item.cloudOnly && [cache restoreMetadataOfItem:item]) PORefineMetadataDate(item, item.fileDate);
         [items addObject:item];
-        if (progress && items.count % 50 == 0) progress(POScanPhaseEnumerating, items.count, 0);
+        if (progress && items.count % 500 == 0) progress(POScanPhaseEnumerating, items.count, 0);
+        if (_enumerated && !_didPublishCachedPreview && items.count == 200) _enumerated([items copy]);
     }
 }
 
@@ -800,7 +986,8 @@ static void PODateFromTakeoutSidecars(NSArray<POPhotoItem *> *items, NSArray<NSU
             work(items[index]);
         }
         NSUInteger done = (NSUInteger)atomic_fetch_add(&self->_done, 1) + 1;
-        if (progress && (done % 20 == 0 || done == total)) progress(phase, done, total);
+        NSUInteger interval = phase == POScanPhaseMetadata ? 500 : 100;
+        if (progress && (done % interval == 0 || done == total)) progress(phase, done, total);
     });
 }
 

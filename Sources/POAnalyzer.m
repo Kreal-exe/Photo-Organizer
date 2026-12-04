@@ -13,6 +13,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <stdatomic.h>
 #import <sys/stat.h>
+#import <CommonCrypto/CommonDigest.h>
 
 /// Longest side of the picture handed to the models; they work on far smaller inputs than a full photo.
 static const NSInteger POAnalysisPixelSize = 512;
@@ -25,11 +26,15 @@ static const NSInteger POMaximumVideoFrames = 5;
 #pragma mark - Remembered results
 
 /// identity of a file → {"l": {label: confidence}, "n": {model id: score}, "f": [face embedding], "b": [face box], "p": people in the photo, "h": visual hash (0 when the picture is too plain to have one), "t": the text written in the picture, lower-cased, "te": whether it is a caption at the top or the bottom, "kv": MobileCLIP's vectors of the picture — its centre and the whole of it — float16 (see POKinds.h)}. The identity survives moving and
-/// renaming the file on its volume, and changes when the file's contents do.
+/// renaming the file on its volume; the name and size are also kept for finding the same file after a copy to another disk.
 @interface POAnalysisCache : NSObject
 @property (class, nonatomic, readonly) POAnalysisCache *sharedCache;
 + (nullable NSString *)keyForURL:(NSURL *)url;
+- (nullable NSString *)portableKeyForURL:(NSURL *)url;
 - (nullable NSDictionary *)recordForKey:(NSString *)key;
+- (void)prepareWindowsCacheForRootURL:(NSURL *)rootURL;
+- (void)rebuildNameSizeIndex;
+- (void)indexRecord:(NSString *)key record:(NSDictionary *)record;
 - (void)setLabels:(nullable NSDictionary *)labels nudityScore:(nullable NSNumber *)score model:(nullable NSString *)model
             faces:(nullable NSArray<NSData *> *)faces visualHash:(nullable NSNumber *)visualHash forKey:(NSString *)key;
 - (void)setPeopleCount:(NSInteger)count forKey:(NSString *)key;
@@ -40,9 +45,31 @@ static const NSInteger POMaximumVideoFrames = 5;
 - (void)removeAll;
 @end
 
+static NSDictionary *POAnalysisIdentityForKey(NSString *key) {
+    NSArray<NSString *> *parts = [key componentsSeparatedByString:@"|"];
+    if (parts.count != 2) return nil;
+    NSArray<NSString *> *numbers = [parts[0] componentsSeparatedByString:@"-"];
+    if (numbers.count != 4) return nil;
+    unsigned long long size = 0;
+    if (sscanf(numbers[2].UTF8String, "%llu", &size) != 1) return nil;
+    NSString *base64 = [parts[1] stringByReplacingOccurrencesOfString:@"_" withString:@"/"];
+    base64 = [base64 stringByReplacingOccurrencesOfString:@"-" withString:@"+"];
+    while (base64.length % 4) base64 = [base64 stringByAppendingString:@"="];
+    NSData *nameData = [[NSData alloc] initWithBase64EncodedString:base64 options:0];
+    NSString *name = [[NSString alloc] initWithData:nameData encoding:NSUTF8StringEncoding];
+    return name ? @{@"name": name, @"size": @(size)} : nil;
+}
+
+static NSString *POAnalysisNameSizeKey(NSString *name, unsigned long long size) {
+    return [NSString stringWithFormat:@"%@\x1f%llu", name.lowercaseString, size];
+}
+
 @implementation POAnalysisCache {
     NSMutableDictionary<NSString *, NSDictionary *> *_records;
+    NSMutableDictionary<NSString *, id> *_recordsByNameAndSize; // cache key, or NSNull when ambiguous
     NSUInteger _unsaved;
+    NSURL *_libraryRootURL;
+    NSMutableSet<NSString *> *_preparedRoots;
 }
 
 + (POAnalysisCache *)sharedCache {
@@ -59,17 +86,139 @@ static const NSInteger POMaximumVideoFrames = 5;
 }
 
 + (NSString *)keyForURL:(NSURL *)url {
+    return [self.sharedCache portableKeyForURL:url];
+}
+
+- (NSString *)portableKeyForURL:(NSURL *)url {
     struct stat info;
     if (stat(url.fileSystemRepresentation, &info) != 0) return nil;
-    return [NSString stringWithFormat:@"%d-%llu-%lld-%ld", info.st_dev, (unsigned long long)info.st_ino, (long long)info.st_size, (long)info.st_mtimespec.tv_sec];
+    NSString *legacy = [NSString stringWithFormat:@"%d-%llu-%lld-%ld", info.st_dev, (unsigned long long)info.st_ino,
+                        (long long)info.st_size, (long)info.st_mtimespec.tv_sec];
+    NSString *name = url.lastPathComponent.lowercaseString;
+    NSData *nameData = [name dataUsingEncoding:NSUTF8StringEncoding];
+    NSString *encodedName = [[nameData base64EncodedStringWithOptions:0] stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+    encodedName = [[encodedName stringByReplacingOccurrencesOfString:@"+" withString:@"-"] stringByReplacingOccurrencesOfString:@"=" withString:@""];
+    NSString *suffix = [NSString stringWithFormat:@"|%@", encodedName];
+
+    @synchronized (self) {
+        // Upgrade an exact old key in place. Older macOS releases did not retain the file name in this cache.
+        NSMutableDictionary *old = [_records[legacy] mutableCopy];
+        NSString *key = [legacy stringByAppendingString:suffix];
+        if (old && !_records[key]) {
+            old[@"name"] = name;
+            old[@"size"] = @(info.st_size);
+            _records[key] = old;
+            [self indexRecord:key record:old];
+            _unsaved++;
+        }
+        if (_records[key]) return key;
+
+        // Windows recognition records are keyed by this library's relative name and size.
+        if (_libraryRootURL && [url.path hasPrefix:[_libraryRootURL.path stringByAppendingString:@"/"]]) {
+            NSString *relative = [[url.path substringFromIndex:_libraryRootURL.path.length + 1] lowercaseString];
+            NSData *relativeData = [relative dataUsingEncoding:NSUTF8StringEncoding];
+            NSString *encodedPath = [[relativeData base64EncodedStringWithOptions:0] stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+            encodedPath = [[encodedPath stringByReplacingOccurrencesOfString:@"+" withString:@"-"] stringByReplacingOccurrencesOfString:@"=" withString:@""];
+            NSString *windowsKey = [NSString stringWithFormat:@"windows|%@|%llu", encodedPath, (unsigned long long)info.st_size];
+            if (_records[windowsKey]) return windowsKey;
+        }
+
+        // A name and size can move between folders and volumes. The index is built once, not by walking the whole
+        // cache for every photo (which made a 50,000-file library take billions of comparisons).
+        id match = _recordsByNameAndSize[POAnalysisNameSizeKey(name, (unsigned long long)info.st_size)];
+        if ([match isKindOfClass:NSString.class]) return match;
+    }
+    return [legacy stringByAppendingString:suffix];
+}
+
+- (void)prepareWindowsCacheForRootURL:(NSURL *)rootURL {
+    if (!rootURL) return;
+    NSString *root = rootURL.URLByStandardizingPath.path;
+    NSData *rootData = [root dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(rootData.bytes, (CC_LONG)rootData.length, digest);
+    NSMutableString *hex = [NSMutableString string];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", digest[i]];
+
+    @synchronized (self) {
+        if (!_preparedRoots) _preparedRoots = [NSMutableSet set];
+        if ([_preparedRoots containsObject:root]) return;
+        [_preparedRoots addObject:root];
+        _libraryRootURL = [NSURL fileURLWithPath:root isDirectory:YES];
+    }
+
+    NSURL *support = [NSFileManager.defaultManager URLForDirectory:NSApplicationSupportDirectory inDomain:NSUserDomainMask
+                                                 appropriateForURL:nil create:YES error:NULL];
+    NSURL *appData = [support URLByAppendingPathComponent:@"Photo Organizer" isDirectory:YES];
+    NSURL *imports = [appData URLByAppendingPathComponent:@"recognition-imports" isDirectory:YES];
+    [NSFileManager.defaultManager createDirectoryAtURL:imports withIntermediateDirectories:YES attributes:nil error:NULL];
+    NSURL *output = [imports URLByAppendingPathComponent:[hex stringByAppendingPathExtension:@"plist"]];
+    NSURL *source = [appData URLByAppendingPathComponent:@"recognition.bin"];
+    NSDate *sourceDate = nil, *outputDate = nil;
+    [source getResourceValue:&sourceDate forKey:NSURLContentModificationDateKey error:NULL];
+    [output getResourceValue:&outputDate forKey:NSURLContentModificationDateKey error:NULL];
+    if (!sourceDate) return;
+
+    if (!outputDate || [outputDate compare:sourceDate] == NSOrderedAscending) {
+        NSURL *script = [NSBundle.mainBundle URLForResource:@"import_windows_recognition" withExtension:@"py"];
+        if (!script) return;
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSString *python = nil;
+        for (NSString *directory in @[@"/opt/homebrew/bin", @"/usr/local/bin", @"/Library/Frameworks/Python.framework/Versions/Current/bin", @"/usr/bin"]) {
+            for (NSString *name in @[@"python3.15", @"python3.14", @"python3.13", @"python3.12", @"python3.11", @"python3.10", @"python3"]) {
+                NSString *candidate = [directory stringByAppendingPathComponent:name];
+                if ([fm isExecutableFileAtPath:candidate]) { python = candidate; break; }
+            }
+            if (python) break;
+        }
+        if (!python) return;
+        NSTask *task = [NSTask new];
+        task.executableURL = [NSURL fileURLWithPath:python];
+        task.arguments = @[@"-I", script.path, @"--root", root, @"--support", appData.path, @"--output", output.path];
+        task.standardInput = NSFileHandle.fileHandleWithNullDevice;
+        task.standardOutput = NSFileHandle.fileHandleWithNullDevice;
+        task.standardError = NSFileHandle.fileHandleWithNullDevice;
+        if (![task launchAndReturnError:NULL]) return;
+        [task waitUntilExit];
+        if (task.terminationStatus != 0) return;
+    }
+    NSDictionary *imported = [NSDictionary dictionaryWithContentsOfURL:output];
+    if (![imported isKindOfClass:NSDictionary.class]) return;
+    @synchronized (self) {
+        [imported enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSDictionary *record, BOOL *stop) {
+            if (![record isKindOfClass:NSDictionary.class]) return;
+            NSMutableDictionary *merged = [_records[key] mutableCopy] ?: [NSMutableDictionary dictionary];
+            [merged addEntriesFromDictionary:record];
+            _records[key] = merged;
+        }];
+        [self rebuildNameSizeIndex];
+    }
 }
 
 - (instancetype)init {
     if ((self = [super init])) {
         NSDictionary *saved = [NSDictionary dictionaryWithContentsOfURL:POAnalysisCache.fileURL];
         _records = [saved isKindOfClass:NSDictionary.class] ? [saved mutableCopy] : [NSMutableDictionary dictionary];
+        [self rebuildNameSizeIndex];
     }
     return self;
+}
+
+- (void)indexRecord:(NSString *)key record:(NSDictionary *)record {
+    NSString *name = record[@"name"];
+    NSNumber *size = record[@"size"];
+    if (![name isKindOfClass:NSString.class] || ![size isKindOfClass:NSNumber.class]) return;
+    NSString *indexKey = POAnalysisNameSizeKey(name, size.unsignedLongLongValue);
+    id previous = _recordsByNameAndSize[indexKey];
+    if (!previous) _recordsByNameAndSize[indexKey] = key;
+    else if (![previous isEqual:key]) _recordsByNameAndSize[indexKey] = NSNull.null;
+}
+
+- (void)rebuildNameSizeIndex {
+    _recordsByNameAndSize = [NSMutableDictionary dictionaryWithCapacity:_records.count];
+    [_records enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSDictionary *record, BOOL *stop) {
+        [self indexRecord:key record:record];
+    }];
 }
 
 - (NSDictionary *)recordForKey:(NSString *)key {
@@ -83,6 +232,7 @@ static const NSInteger POMaximumVideoFrames = 5;
     BOOL shouldSave;
     @synchronized (self) {
         NSMutableDictionary *record = [_records[key] mutableCopy] ?: [NSMutableDictionary dictionary];
+        [record addEntriesFromDictionary:POAnalysisIdentityForKey(key) ?: @{}];
         if (labels) record[@"l"] = labels;
         if (faces) record[@"f"] = faces;
         if (visualHash) record[@"h"] = visualHash;
@@ -92,6 +242,7 @@ static const NSInteger POMaximumVideoFrames = 5;
             record[@"n"] = scores;
         }
         _records[key] = record;
+        [self indexRecord:key record:record];
         shouldSave = ++_unsaved >= 500;   // a crash or a quit loses at most this many results
     }
     if (shouldSave) [self save];
@@ -101,9 +252,11 @@ static const NSInteger POMaximumVideoFrames = 5;
     BOOL shouldSave;
     @synchronized (self) {
         NSMutableDictionary *record = [_records[key] mutableCopy] ?: [NSMutableDictionary dictionary];
+        [record addEntriesFromDictionary:POAnalysisIdentityForKey(key) ?: @{}];
         record[@"t"] = text;
         record[@"te"] = @(atEdge);
         _records[key] = record;
+        [self indexRecord:key record:record];
         shouldSave = ++_unsaved >= 500;
     }
     if (shouldSave) [self save];
@@ -113,10 +266,12 @@ static const NSInteger POMaximumVideoFrames = 5;
     BOOL shouldSave;
     @synchronized (self) {
         NSMutableDictionary *record = [_records[key] mutableCopy] ?: [NSMutableDictionary dictionary];
+        [record addEntriesFromDictionary:POAnalysisIdentityForKey(key) ?: @{}];
         // "k", the centre alone, came first: the two views replace it.
         [record removeObjectForKey:@"k"];
         record[@"kv"] = vectors;
         _records[key] = record;
+        [self indexRecord:key record:record];
         shouldSave = ++_unsaved >= 500;
     }
     if (shouldSave) [self save];
@@ -125,8 +280,10 @@ static const NSInteger POMaximumVideoFrames = 5;
 - (void)setFaceBoxes:(NSArray *)boxes forKey:(NSString *)key {
     @synchronized (self) {
         NSMutableDictionary *record = [_records[key] mutableCopy] ?: [NSMutableDictionary dictionary];
+        [record addEntriesFromDictionary:POAnalysisIdentityForKey(key) ?: @{}];
         record[@"b"] = boxes;
         _records[key] = record;
+        [self indexRecord:key record:record];
         _unsaved++;
     }
 }
@@ -135,8 +292,10 @@ static const NSInteger POMaximumVideoFrames = 5;
     BOOL shouldSave;
     @synchronized (self) {
         NSMutableDictionary *record = [_records[key] mutableCopy] ?: [NSMutableDictionary dictionary];
+        [record addEntriesFromDictionary:POAnalysisIdentityForKey(key) ?: @{}];
         record[@"p"] = @(count);
         _records[key] = record;
+        [self indexRecord:key record:record];
         shouldSave = ++_unsaved >= 500;
     }
     if (shouldSave) [self save];
@@ -157,6 +316,7 @@ static const NSInteger POMaximumVideoFrames = 5;
 - (void)removeAll {
     @synchronized (self) {
         [_records removeAllObjects];
+        [_recordsByNameAndSize removeAllObjects];
         _unsaved = 1;
     }
     [self save];
@@ -261,6 +421,7 @@ static NSUInteger POResultsGeneration;
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         POAnalysisCache *cache = POAnalysisCache.sharedCache;
+        [cache prepareWindowsCacheForRootURL:self->_items.firstObject.rootURL];
         POObjectIndex *objectIndex = POObjectIndex.sharedIndex;
         NSString *modelKey = model.identifier;
 
@@ -285,8 +446,9 @@ static NSUInteger POResultsGeneration;
             item.textAtEdge = record[@"te"];
             NSArray<NSData *> *kindVectors = [record[@"kv"] isKindOfClass:NSArray.class] ? record[@"kv"] : nil;
             POSetKindVectors(item, kindVectors);
+            if (kindVectors.count) [objectIndex setMobileCLIPVectors:kindVectors forKey:key];
             // Pictures and collages are told by MobileCLIP once its model is there; nothing to look at in a video.
-            BOOL needsKinds = wantsKinds && !item.isVideo && kindVectors.count != 2;
+            BOOL needsKinds = wantsKinds && !item.isVideo && kindVectors.count == 0;
             // Text came later than the rest: files analysed before are completed with it.
             // Where the text lies came later still: text read before is read again for it.
             BOOL needsText = (!item.text || !item.textAtEdge) && POWorthReadingText(item, labels ?: record[@"l"]);
@@ -296,7 +458,10 @@ static NSUInteger POResultsGeneration;
             item.visualHash = hash.unsignedLongLongValue ? hash : nil;
             BOOL needsHash = !hash && !item.isVideo;
             BOOL needsObjects = wantsLabels && !item.isVideo && ![objectIndex hasVectorsForKey:key];
-            if ((wantsLabels && !labels) || (modelKey && !score) || (wantsFaces && !faces) || needsCount || needsHash || needsObjects || needsText || needsKinds) {
+            // Face embeddings are image-only. Videos have no `f` entry in older Windows caches; treating that as a
+            // cache miss queued every video through the face model on each first Mac scan, despite video faces not
+            // being supported.
+            if ((wantsLabels && !labels) || (modelKey && !score) || (wantsFaces && !item.isVideo && !faces) || needsCount || needsHash || needsObjects || needsText || needsKinds) {
                 [pending addObject:item];
                 [pendingKeys addObject:key];
             }
@@ -330,7 +495,7 @@ static NSUInteger POResultsGeneration;
             if (atomic_load(&self->_cancelled)) return;
             @autoreleasepool {
                 POPhotoItem *item = pending[index];
-                BOOL needsFaces = embedder && !item.faces;
+                BOOL needsFaces = embedder && !item.isVideo && !item.faces;
                 BOOL needsCount = wantsFaces && !item.isVideo && !item.peopleCount && (needsFaces || item.faces.count);
                 NSArray *images = POImagesForItem(item, (needsFaces || needsCount) && !item.isVideo ? POFacePixelSize : POAnalysisPixelSize);
                 NSDictionary *labels = nil;

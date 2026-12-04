@@ -23,6 +23,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// of one app with other numbers, therefore stay two pictures.
 + (NSArray<NSArray<POPhotoItem *> *> *)setsInItems:(NSArray<POPhotoItem *> *)items;
 
+/// A previously computed grouping for this exact cached library snapshot, if one is available.
++ (nullable NSArray<NSArray<POPhotoItem *> *> *)cachedSetsInItems:(NSArray<POPhotoItem *> *)items;
+/// Remember the grouping for the current snapshot so the next open does not search for it again.
++ (void)rememberSets:(NSArray<NSArray<POPhotoItem *> *> *)sets forItems:(NSArray<POPhotoItem *> *)items;
+
 /// YES when the picture at `url` shows what `item` shows, pixel by pixel, though saved differently (other metadata,
 /// compression or size) — the same test the sets above pass. Reads both files; NO for a video or an unreadable file.
 + (BOOL)isSamePictureAtURL:(NSURL *)url asItem:(POPhotoItem *)item;

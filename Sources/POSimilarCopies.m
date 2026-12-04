@@ -83,7 +83,75 @@ static NSURL *POVerdictsURL(void) {
     return [folder URLByAppendingPathComponent:@"copies.plist"];
 }
 
+static NSURL *POCopyGroupsURL(void) {
+    return [POVerdictsURL().URLByDeletingLastPathComponent URLByAppendingPathComponent:@"similar-copy-groups.plist"];
+}
+
+static NSString *POCopyGroupItemKey(POPhotoItem *item) {
+    return [NSString stringWithFormat:@"%@\n%@", item.rootURL.path ?: @"", item.relativePath];
+}
+
+/// A compact key for cached scan and recognition results. File name, size, dimensions, fingerprints and exact-copy
+/// links change whenever the inputs that affect grouping change; no photo pixels are read to make this key.
+static NSString *POCopyGroupsSnapshotKey(NSArray<POPhotoItem *> *items) {
+    NSArray<POPhotoItem *> *ordered = [items sortedArrayUsingComparator:^NSComparisonResult(POPhotoItem *a, POPhotoItem *b) {
+        return [POCopyGroupItemKey(a) compare:POCopyGroupItemKey(b)];
+    }];
+    NSMutableData *data = [NSMutableData data];
+    for (POPhotoItem *item in ordered) {
+        NSString *row = [NSString stringWithFormat:@"%@\t%llu\t%ld\t%ld\t%@\t%@\t%@\n",
+                         POCopyGroupItemKey(item), item.fileSize, (long)item.pixelWidth, (long)item.pixelHeight,
+                         item.visualHash ?: @"-", item.contentHash ?: @"-", item.duplicateOf ? POCopyGroupItemKey(item.duplicateOf) : @"-"];
+        [data appendData:[row dataUsingEncoding:NSUTF8StringEncoding]];
+    }
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (NSUInteger i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", digest[i]];
+    return hex;
+}
+
 @implementation POSimilarCopies
+
++ (NSArray<NSArray<POPhotoItem *> *> *)cachedSetsInItems:(NSArray<POPhotoItem *> *)items {
+    NSString *snapshot = POCopyGroupsSnapshotKey(items);
+    @synchronized (self) {
+        NSDictionary *saved = [NSDictionary dictionaryWithContentsOfURL:POCopyGroupsURL()];
+        NSArray *encoded = [saved isKindOfClass:NSDictionary.class] ? saved[snapshot] : nil;
+        if (![encoded isKindOfClass:NSArray.class]) return nil;
+        NSMutableDictionary<NSString *, POPhotoItem *> *byKey = [NSMutableDictionary dictionaryWithCapacity:items.count];
+        for (POPhotoItem *item in items) byKey[POCopyGroupItemKey(item)] = item;
+        NSMutableArray<NSArray<POPhotoItem *> *> *sets = [NSMutableArray arrayWithCapacity:encoded.count];
+        for (id group in encoded) {
+            if (![group isKindOfClass:NSArray.class] || [group count] < 2) return nil;
+            NSMutableArray<POPhotoItem *> *members = [NSMutableArray arrayWithCapacity:[group count]];
+            for (id key in group) {
+                POPhotoItem *item = [key isKindOfClass:NSString.class] ? byKey[key] : nil;
+                if (!item) return nil;
+                [members addObject:item];
+            }
+            [sets addObject:members];
+        }
+        return [self reorderedSets:sets];
+    }
+}
+
++ (void)rememberSets:(NSArray<NSArray<POPhotoItem *> *> *)sets forItems:(NSArray<POPhotoItem *> *)items {
+    NSString *snapshot = POCopyGroupsSnapshotKey(items);
+    NSMutableArray *encoded = [NSMutableArray arrayWithCapacity:sets.count];
+    for (NSArray<POPhotoItem *> *group in sets) {
+        NSMutableArray *members = [NSMutableArray arrayWithCapacity:group.count];
+        for (POPhotoItem *item in group) [members addObject:POCopyGroupItemKey(item)];
+        [encoded addObject:members];
+    }
+    @synchronized (self) {
+        NSMutableDictionary *saved = [[NSDictionary dictionaryWithContentsOfURL:POCopyGroupsURL()] mutableCopy] ?: [NSMutableDictionary dictionary];
+        saved[snapshot] = encoded;
+        // Keep only a few library snapshots; the file list and group paths are small, and stale snapshots are useless.
+        while (saved.count > 4) [saved removeObjectForKey:saved.allKeys.firstObject];
+        [saved writeToURL:POCopyGroupsURL() atomically:YES];
+    }
+}
 
 + (NSNumber *)visualHashOfImage:(CGImageRef)image {
     // 9×8 grey pixels; each bit says whether a pixel is brighter than its right-hand neighbour.

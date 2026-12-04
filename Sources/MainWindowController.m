@@ -105,6 +105,7 @@ typedef NS_ENUM(NSInteger, POCompressState) { POCompressWaiting, POCompressRunni
 @end
 
 @interface MainWindowController () <NSToolbarDelegate, NSWindowDelegate, NSDraggingDestination, POSidebarDelegate, NSSearchFieldDelegate>
+- (void)scanner:(POScanner *)scanner didEnumerateItems:(NSArray<POPhotoItem *> *)items;
 @end
 
 NSString *const POUnfinishedFolderKey = @"POUnfinishedFolder";
@@ -129,6 +130,7 @@ static POMediaKind POMediaKindOfItem(POPhotoItem *item);
     NSSearchToolbarItem *_searchItem;
     NSArray<NSString *> *_searchTokens;   // words typed into the search field; empty when not searching
     POAnalyzer *_analyzer;
+    POPlan *_copyGroupingPlan;             // don't start the same potentially large grouping twice at once
     void (^_afterTrash)(void);            // what follows taking the duplicates to the Trash after organizing                // non-nil while files are being recognised in the background
     NSArray<POPerson *> *_people;         // groups of faces found in the folder
     NSArray<NSArray<POPhotoItem *> *> *_copySets;   // resized / recompressed copies of one picture, best first
@@ -159,6 +161,7 @@ static POMediaKind POMediaKindOfItem(POPhotoItem *item);
     NSButton *_popoverStop;
     BOOL _compressStoppedByHand, _resumeAsked;
     BOOL _scanInBackground, _scanShownInBackground;   // the open library scanned again behind it
+    BOOL _scanPublishesPreview;
     NSTimer *_searchTimer;                // the grid follows the search field once typing pauses
     NSTimer *_regroupTimer;               // people are grouped again every few seconds while faces are being found
     BOOL _regrouping, _regroupAgain;
@@ -495,6 +498,7 @@ static POMediaKind POMediaKindOfItem(POPhotoItem *item);
     // Never a page in place of the library: the progress goes to the status line. A folder opened anew shows the
     // library at once, empty for the second the scan takes (it reads what earlier scans found). As on Windows.
     _scanShownInBackground = YES;
+    _scanPublishesPreview = !_scanInBackground;
     if (!_scanInBackground) {
         _plan = nil;
         [self reloadSidebar];
@@ -507,9 +511,25 @@ static POMediaKind POMediaKindOfItem(POPhotoItem *item);
     __weak typeof(self) weakSelf = self;
     [scanner startWithProgress:^(POScanPhase phase, NSUInteger done, NSUInteger total) {
         [weakSelf scanner:scanner didProgressInPhase:phase done:done total:total];
+    } enumerated:^(NSArray<POPhotoItem *> *items) {
+        [weakSelf scanner:scanner didEnumerateItems:items];
     } completion:^(NSArray<POPhotoItem *> *items) {
         [weakSelf scanner:scanner didFinishWithItems:items];
     }];
+}
+
+- (void)scanner:(POScanner *)scanner didEnumerateItems:(NSArray<POPhotoItem *> *)items {
+    if (scanner != _scanner || !_scanPublishesPreview || items.count == 0) return;
+    // Put the first thumbnails on screen while the date and size cache is being applied in the background. Later
+    // batches replace this provisional plan; the final plan is rebuilt after cached and embedded dates settle.
+    POPlan *plan = [[POPlan alloc] initWithRootURL:scanner.rootURL items:items];
+    plan.sourceURLs = scanner.rootURLs;
+    [plan loadOptionsFromDefaults];
+    [plan rebuild];
+    _plan = plan;
+    // Sidebar counts also build date suggestions for every file. Defer that work until the final scan plan.
+    [self updateGrid];
+    [self updateUI];
 }
 
 - (void)scanner:(POScanner *)scanner didProgressInPhase:(POScanPhase)phase done:(NSUInteger)done total:(NSUInteger)total {
@@ -532,6 +552,7 @@ static POMediaKind POMediaKindOfItem(POPhotoItem *item);
 - (void)scanner:(POScanner *)scanner didFinishWithItems:(NSArray<POPhotoItem *> *)items {
     if (scanner != _scanner) return;   // superseded by a newer scan, or cancelled
     _scanner = nil;
+    _scanPublishesPreview = NO;
     if (items) {
         _plan = [[POPlan alloc] initWithRootURL:scanner.rootURL items:items];
         _plan.sourceURLs = scanner.rootURLs;
@@ -1442,12 +1463,23 @@ static NSString *const POObjectFiltersKey = @"objectFilters";
 
 - (void)regroupCopies {
     POPlan *plan = _plan;
-    if (!plan) return;
+    if (!plan || _copyGroupingPlan == plan) return;
+    _copyGroupingPlan = plan;
     // The candidates are compared pixel by pixel, which takes a while on a large folder: the status line says so.
     NSString *searching = POL(@"Поиск похожих копий…"), *status = _content.analysisStatus;
-    if (!_analyzer) [_content setAnalysisStatus:searching];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSArray<NSArray<POPhotoItem *> *> *sets = [POSimilarCopies setsInItems:plan.items];
+    // Similar-copy grouping can compare many candidates in a large library. Keep it below scrolling,
+    // thumbnail decoding and foreground user actions so the library stays responsive while it runs.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSArray<NSArray<POPhotoItem *> *> *sets = [POSimilarCopies cachedSetsInItems:plan.items];
+        if (!sets) {
+            // Only show the search status when this is a genuinely new or changed library snapshot. A cache hit
+            // restores the groups directly; it must not look as if the app is searching again.
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                if (self->_plan == plan && !self->_analyzer) [self->_content setAnalysisStatus:searching];
+            });
+            sets = [POSimilarCopies setsInItems:plan.items];
+            [POSimilarCopies rememberSets:sets forItems:plan.items];
+        }
         NSUInteger dated = [POSimilarCopies shareDatesInSets:sets];
         dispatch_async(dispatch_get_main_queue(), ^{
             if (self->_plan != plan) return;
@@ -1746,7 +1778,8 @@ static BOOL POIsStillThere(POPhotoItem *item) {
     POObjectPickerController *picker = [[POObjectPickerController alloc] initWithImage:image initialRect:initial];
     __weak typeof(self) weakSelf = self;
     picker.completion = ^(CGRect rect) {
-        NSData *query = [POObjectIndex queryVectorForImage:image rect:rect];
+        NSData *query = [POObjectIndex mobileCLIPQueryVectorForImage:image rect:rect]
+                   ?: [POObjectIndex queryVectorForImage:image rect:rect];
         CGImageRelease(image);
         typeof(self) me = weakSelf;
         if (!me || !query) return;
@@ -1981,6 +2014,7 @@ static BOOL POIsStillThere(POPhotoItem *item) {
     [self updateGrid];
     [self updateUI];
     [self regroupPeople];
+    _copyGroupingPlan = nil;
     [self regroupCopies];
 }
 
@@ -2860,11 +2894,8 @@ static NSMapTable<POPhotoItem *, POPhotoItem *> *POKeepersOfDuplicates(NSArray<P
         [NSUserDefaults.standardUserDefaults removeObjectForKey:POUnfinishedFolderKey];
         return;
     }
-    BOOL detectsNudity = POSettings.detectsNudity;
     POAnalyzer *analyzer = [[POAnalyzer alloc] initWithItems:_plan.items];
     _analyzer = analyzer;
-    NSString *notReady = detectsNudity && !POModel.selectedModel.isReady
-        ? POL(@"Модель наготы не загружена — «Настройки»") : nil;
     [_content setAnalysisStatus:POL(@"Распознавание…")];
     _analysisSettings = [self analysisSettings];
     if (POSettings.groupsFaces && POModel.faceModel.isReady) {
@@ -2878,7 +2909,8 @@ static NSMapTable<POPhotoItem *, POPhotoItem *> *POKeepersOfDuplicates(NSArray<P
         // What was known from before is in place: the kinds (pictures, collages…) may have changed with it, and copies of
         // one picture (a RAW and its JPEG, resized versions) can be found with it, while the rest is being recognised.
         if (done == 0) {
-            [me kindsDidChange];
+            // The provisional library is already visible. Rebuilding the whole 50k-item plan here
+            // delayed the first paint while cached results were merely being loaded.
             [me regroupCopies];
         }
         NSString *status = [NSString stringWithFormat:POL(@"Распознавание: %@ из %@"), PONumber(done), PONumber(total)];
@@ -2891,7 +2923,8 @@ static NSMapTable<POPhotoItem *, POPhotoItem *> *POKeepersOfDuplicates(NSArray<P
         [me->_regroupTimer invalidate];
         me->_regroupTimer = nil;
         [NSUserDefaults.standardUserDefaults removeObjectForKey:POUnfinishedFolderKey];
-        [me analysisDidFinishWithMessage:errorMessage ?: notReady];
+        // Nothing at the top but what went wrong: the models are fetched by themselves (AppDelegate). As on Windows.
+        [me analysisDidFinishWithMessage:errorMessage];
     }];
 }
 

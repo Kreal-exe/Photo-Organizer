@@ -92,13 +92,13 @@ static NSString *POFirstExecutable(NSArray<NSString *> *paths) {
 static NSString *POFindPython(void) {
     NSMutableArray<NSString *> *candidates = [NSMutableArray array];
     for (NSString *directory in @[@"/opt/homebrew/bin", @"/usr/local/bin", @"/Library/Frameworks/Python.framework/Versions/Current/bin", @"/usr/bin"]) {
-        for (NSString *name in @[@"python3.13", @"python3.12", @"python3.11", @"python3.10", @"python3"]) {
+        for (NSString *name in @[@"python3.15", @"python3.14", @"python3.13", @"python3.12", @"python3.11", @"python3.10", @"python3"]) {
             [candidates addObject:[directory stringByAppendingPathComponent:name]];
         }
     }
     for (NSString *path in candidates) {
         if (![NSFileManager.defaultManager isExecutableFileAtPath:path]) continue;
-        if (PORun(path, @[@"-c", @"import sys; sys.exit(0 if (3, 10) <= sys.version_info[:2] <= (3, 13) else 1)"], nil) == 0) return path;
+        if (PORun(path, @[@"-c", @"import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)"], nil) == 0) return path;
     }
     return nil;
 }
